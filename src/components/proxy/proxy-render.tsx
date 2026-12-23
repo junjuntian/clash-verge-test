@@ -25,15 +25,27 @@ import { downloadIconCache } from "@/services/cmds";
 interface RenderProps {
   item: IRenderItem;
   indent: boolean;
+  chinaMap?: Record<string, INodeChinaStatus>;
+  checkingChina?: boolean;
   onLocation: (group: IProxyGroupItem) => void;
   onCheckAll: (groupName: string) => void;
+  onCheckChina: (groupName: string) => void;
   onHeadState: (groupName: string, patch: Partial<HeadState>) => void;
   onChangeProxy: (group: IProxyGroupItem, proxy: IProxyItem) => void;
 }
 
 export const ProxyRender = (props: RenderProps) => {
-  const { indent, item, onLocation, onCheckAll, onHeadState, onChangeProxy } =
-    props;
+  const {
+    indent,
+    item,
+    chinaMap,
+    checkingChina,
+    onLocation,
+    onCheckAll,
+    onCheckChina,
+    onHeadState,
+    onChangeProxy,
+  } = props;
   const { type, group, headState, proxy, proxyCol } = item;
   const { verge } = useVerge();
   const enable_group_icon = verge?.enable_group_icon ?? true;
@@ -131,10 +143,11 @@ export const ProxyRender = (props: RenderProps) => {
         sx={{ pl: 2, pr: 3, mt: indent ? 1 : 0.5, mb: 1 }}
         url={group.testUrl}
         groupName={group.name}
-        currentNode={group.now}
+        checkingChina={checkingChina}
         headState={headState!}
         onLocation={() => onLocation(group)}
         onCheckDelay={() => onCheckAll(group.name)}
+        onCheckChina={() => onCheckChina(group.name)}
         onHeadState={(p) => onHeadState(group.name, p)}
       />
     );
@@ -147,6 +160,7 @@ export const ProxyRender = (props: RenderProps) => {
         proxy={proxy!}
         selected={group.now === proxy?.name}
         showType={headState?.showType}
+        chinaStatus={chinaMap?.[`${group.name}::${proxy?.name}`]}
         sx={{ py: 0, pl: 2 }}
         onClick={() => onChangeProxy(group, proxy!)}
       />
@@ -180,10 +194,11 @@ export const ProxyRender = (props: RenderProps) => {
           proxy={proxy!}
           selected={group.now === proxy.name}
           showType={headState?.showType}
+          chinaStatus={chinaMap?.[`${group.name}::${proxy.name}`]}
           onClick={() => onChangeProxy(group, proxy!)}
         />
       ));
-    }, [proxyCol, group, headState]);
+    }, [proxyCol, group, headState, chinaMap]);
     return (
       <Box
         sx={{

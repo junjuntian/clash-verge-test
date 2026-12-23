@@ -370,6 +370,8 @@
   "GeoData Updated": "GeoData Updated",
   "Currently on the Latest Version": "Currently on the Latest Version",
   "Check IP China Status": "Check IP China Status (Gemini)",
+  "Check Group IP China Status": "Batch check all nodes in this group for CN redirect",
+  "CN Redirect": "CN",
   "IP China Check Title": "IP Region / Gemini Check",
   "IP China Check Tip": "Checks current proxy exit under active rules/node",
   "Testing IP China Status": "Checking Gemini / Exit IP / YouTube...",

@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 
 pub const UNLOCK_PROGRESS_EVENT: &str = "verge://unlock-check-progress";
+pub const CHINA_CHECK_PROGRESS_EVENT: &str = "verge://china-check-progress";
 
 const MAX_CONCURRENT_CHECKS: usize = 4;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -102,6 +103,370 @@ pub struct IpChinaCheckResult {
     pub youtube_code: Option<String>,
     pub check_time: String,
     pub gemini_item: UnlockItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeChinaStatus {
+    pub group: String,
+    pub name: String,
+    pub is_china: bool,
+    pub gemini_code: Option<String>,
+    /// "china" | "clean" | "other" | "failed"
+    pub status: String,
+}
+
+struct ProbeGuard {
+    child: Option<std::process::Child>,
+    dir: std::path::PathBuf,
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+const CHINA_CHECK_CONCURRENCY: usize = 6;
+const CHINA_NODE_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn find_mihomo_exe() -> Result<std::path::PathBuf, String> {
+    let exe = tauri::utils::platform::current_exe()
+        .map_err(|e| format!("无法获取当前程序路径: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "无法获取当前程序目录".to_string())?;
+
+    let clash_core = Config::verge()
+        .latest()
+        .clash_core
+        .clone()
+        .unwrap_or_else(|| "verge-mihomo".to_string());
+
+    #[cfg(windows)]
+    let candidates = [
+        format!("{clash_core}.exe"),
+        "verge-mihomo.exe".to_string(),
+        "verge-mihomo-alpha.exe".to_string(),
+    ];
+    #[cfg(not(windows))]
+    let candidates = [
+        clash_core,
+        "verge-mihomo".to_string(),
+        "verge-mihomo-alpha".to_string(),
+    ];
+
+    for name in candidates.iter() {
+        let p = dir.join(name);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
+
+    Err("未找到 verge-mihomo 内核文件".to_string())
+}
+
+fn collect_runtime_proxies() -> std::collections::HashMap<String, serde_yaml::Value> {
+    use std::collections::HashMap;
+    let mut map = HashMap::new();
+
+    let runtime = Config::runtime();
+    let runtime = runtime.latest();
+    let Some(cfg) = runtime.config.as_ref() else {
+        return map;
+    };
+
+    if let Some(seq) = cfg
+        .get(&serde_yaml::Value::from("proxies"))
+        .and_then(|v| v.as_sequence())
+    {
+        for item in seq {
+            if let Some(name) = item
+                .as_mapping()
+                .and_then(|m| m.get(&serde_yaml::Value::from("name")))
+                .and_then(|v| v.as_str())
+            {
+                map.insert(name.to_string(), item.clone());
+            }
+        }
+    }
+
+    // 兼容 proxy-providers 缓存文件中的节点
+    if let (Ok(home_dir), Some(providers)) = (
+        crate::utils::dirs::app_home_dir(),
+        cfg.get(&serde_yaml::Value::from("proxy-providers"))
+            .and_then(|v| v.as_mapping()),
+    ) {
+        for (_pname, pval) in providers {
+            let Some(path_str) = pval
+                .as_mapping()
+                .and_then(|m| m.get(&serde_yaml::Value::from("path")))
+                .and_then(|v| v.as_str())
+            else {
+                continue;
+            };
+            let raw_path = std::path::PathBuf::from(path_str);
+            let full_path = if raw_path.is_absolute() {
+                raw_path
+            } else {
+                home_dir.join(raw_path)
+            };
+            if !full_path.exists() {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(&full_path) {
+                if let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&content) {
+                    if let Some(seq) = doc
+                        .as_mapping()
+                        .and_then(|m| m.get(&serde_yaml::Value::from("proxies")))
+                        .and_then(|v| v.as_sequence())
+                    {
+                        for item in seq {
+                            if let Some(name) = item
+                                .as_mapping()
+                                .and_then(|m| m.get(&serde_yaml::Value::from("name")))
+                                .and_then(|v| v.as_str())
+                            {
+                                map.entry(name.to_string()).or_insert_with(|| item.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    map
+}
+
+fn create_proxy_client(port: u16) -> Result<Client, String> {
+    let proxy = Proxy::all(format!("http://127.0.0.1:{port}"))
+        .map_err(|e| format!("创建节点代理失败: {e}"))?;
+    Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .no_proxy()
+        .proxy(proxy)
+        .user_agent(DEFAULT_USER_AGENT)
+        .danger_accept_invalid_certs(true)
+        .timeout(CHINA_NODE_TIMEOUT)
+        .build()
+        .map_err(|e| format!("创建 HTTP 客户端失败: {e}"))
+}
+
+pub async fn check_group_china_status(
+    group_name: String,
+    proxy_names: Vec<String>,
+) -> Result<Vec<NodeChinaStatus>, String> {
+    let mihomo_exe = find_mihomo_exe()?;
+    let all_proxies = collect_runtime_proxies();
+
+    let mut targets: Vec<(String, serde_yaml::Value)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for name in proxy_names {
+        if matches!(
+            name.as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+        ) {
+            continue;
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(val) = all_proxies.get(&name) {
+            targets.push((name, val.clone()));
+        }
+    }
+
+    if targets.is_empty() {
+        return Err("当前代理组未找到可检测的实体节点".to_string());
+    }
+
+    // 分配临时空闲端口（先全部绑定再统一释放）
+    let mut bound = Vec::with_capacity(targets.len());
+    let mut ports = Vec::with_capacity(targets.len());
+    for _ in 0..targets.len() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("分配临时端口失败: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("读取临时端口失败: {e}"))?
+            .port();
+        ports.push(port);
+        bound.push(listener);
+    }
+    drop(bound);
+
+    // 生成临时配置文件
+    let temp_dir = std::env::temp_dir().join(format!(
+        "clash_verge_china_probe_{}_{}",
+        std::process::id(),
+        chrono::Local::now().timestamp_millis()
+    ));
+    std::fs::create_dir_all(&temp_dir).map_err(|e| format!("创建临时目录失败: {e}"))?;
+    let config_path = temp_dir.join("probe.yaml");
+
+    let mut cfg = serde_yaml::Mapping::new();
+    cfg.insert("mode".into(), "rule".into());
+    cfg.insert("log-level".into(), "silent".into());
+    cfg.insert("ipv6".into(), false.into());
+    cfg.insert("allow-lan".into(), false.into());
+    cfg.insert("mixed-port".into(), 0.into());
+
+    let mut dns = serde_yaml::Mapping::new();
+    dns.insert("enable".into(), true.into());
+    dns.insert("enhanced-mode".into(), "normal".into());
+    dns.insert(
+        "nameserver".into(),
+        serde_yaml::Value::Sequence(vec!["223.5.5.5".into(), "119.29.29.29".into()]),
+    );
+    cfg.insert("dns".into(), serde_yaml::Value::Mapping(dns));
+
+    let proxy_seq: Vec<serde_yaml::Value> = targets.iter().map(|(_, v)| v.clone()).collect();
+    cfg.insert("proxies".into(), serde_yaml::Value::Sequence(proxy_seq));
+
+    let mut listener_seq = Vec::with_capacity(targets.len());
+    let mut node_ports: Vec<(String, u16)> = Vec::with_capacity(targets.len());
+    for (idx, ((name, _), port)) in targets.iter().zip(ports.iter()).enumerate() {
+        let mut l = serde_yaml::Mapping::new();
+        l.insert("name".into(), format!("probe-{idx}").into());
+        l.insert("type".into(), "mixed".into());
+        l.insert("listen".into(), "127.0.0.1".into());
+        l.insert("port".into(), (*port as u64).into());
+        l.insert("proxy".into(), name.as_str().into());
+        listener_seq.push(serde_yaml::Value::Mapping(l));
+        node_ports.push((name.clone(), *port));
+    }
+    cfg.insert("listeners".into(), serde_yaml::Value::Sequence(listener_seq));
+
+    let yaml_text =
+        serde_yaml::to_string(&cfg).map_err(|e| format!("序列化探测配置失败: {e}"))?;
+    std::fs::write(&config_path, yaml_text).map_err(|e| format!("写入探测配置失败: {e}"))?;
+
+    // 启动临时 mihomo（Windows 下无控制台窗口）
+    let mut cmd = std::process::Command::new(&mihomo_exe);
+    cmd.args([
+        "-d",
+        &temp_dir.to_string_lossy(),
+        "-f",
+        &config_path.to_string_lossy(),
+    ])
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("启动临时探测内核失败: {e}"))?;
+
+    let mut guard = ProbeGuard {
+        child: Some(child),
+        dir: temp_dir,
+    };
+
+    // 等待首个端口就绪（最长 5s）
+    let first_port = node_ports[0].1;
+    let mut ready = false;
+    for _ in 0..50 {
+        if let Some(c) = guard.child.as_mut() {
+            if let Ok(Some(status)) = c.try_wait() {
+                return Err(format!("临时探测内核异常退出: {status}"));
+            }
+        }
+        if tokio::net::TcpStream::connect(("127.0.0.1", first_port))
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    if !ready {
+        return Err("临时探测内核启动超时".to_string());
+    }
+
+    // 并发检测每个节点
+    let semaphore = Arc::new(Semaphore::new(CHINA_CHECK_CONCURRENCY));
+    let mut handles = Vec::with_capacity(node_ports.len());
+
+    for (node_name, port) in node_ports {
+        let group = group_name.clone();
+        let semaphore = Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire().await.ok();
+            let item = match create_proxy_client(port) {
+                Ok(client) => {
+                    let (_g_status, g_code) =
+                        tokio::time::timeout(CHINA_NODE_TIMEOUT, fetch_gemini_detail(&client))
+                            .await
+                            .unwrap_or(("Failed", None));
+                    match g_code.as_deref() {
+                        Some("CHN") => NodeChinaStatus {
+                            group,
+                            name: node_name,
+                            is_china: true,
+                            gemini_code: g_code,
+                            status: "china".to_string(),
+                        },
+                        Some(code) if GEMINI_BLOCKED_CODES.contains(&code) => NodeChinaStatus {
+                            group,
+                            name: node_name,
+                            is_china: false,
+                            gemini_code: g_code,
+                            status: "other".to_string(),
+                        },
+                        Some(_) => NodeChinaStatus {
+                            group,
+                            name: node_name,
+                            is_china: false,
+                            gemini_code: g_code,
+                            status: "clean".to_string(),
+                        },
+                        None => NodeChinaStatus {
+                            group,
+                            name: node_name,
+                            is_china: false,
+                            gemini_code: None,
+                            status: "failed".to_string(),
+                        },
+                    }
+                }
+                Err(_) => NodeChinaStatus {
+                    group,
+                    name: node_name,
+                    is_china: false,
+                    gemini_code: None,
+                    status: "failed".to_string(),
+                },
+            };
+
+            if let Some(window) = handle::Handle::global().get_window() {
+                let _ = window.emit(CHINA_CHECK_PROGRESS_EVENT, &item);
+            }
+            item
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+
+    // guard 在这里 drop，自动 kill 临时内核并清理临时目录
+    drop(guard);
+    Ok(results)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

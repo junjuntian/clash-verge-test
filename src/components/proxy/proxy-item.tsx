@@ -15,12 +15,14 @@ import {
 import { BaseLoading } from "@/components/base";
 import delayManager from "@/services/delay";
 import { useVerge } from "@/hooks/use-verge";
+import { useTranslation } from "react-i18next";
 
 interface Props {
   group: IProxyGroupItem;
   proxy: IProxyItem;
   selected: boolean;
   showType?: boolean;
+  chinaStatus?: INodeChinaStatus;
   sx?: SxProps<Theme>;
   onClick?: (name: string) => void;
 }
@@ -44,7 +46,9 @@ const TypeBox = styled(Box)(({ theme }) => ({
 }));
 
 export const ProxyItem = (props: Props) => {
-  const { group, proxy, selected, showType = true, sx, onClick } = props;
+  const { group, proxy, selected, showType = true, chinaStatus, sx, onClick } =
+    props;
+  const { t } = useTranslation();
 
   const presetList = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
   const isPreset = presetList.includes(proxy.name);
@@ -136,10 +140,28 @@ export const ProxyItem = (props: Props) => {
         <ListItemIcon
           sx={{
             justifyContent: "flex-end",
+            alignItems: "center",
             color: "primary.main",
-            display: isPreset ? "none" : "",
+            display: isPreset ? "none" : "flex",
+            flexShrink: 0,
           }}
         >
+          {chinaStatus?.is_china && (
+            <Box
+              component="span"
+              title={`Gemini: ${chinaStatus.gemini_code || "CHN"}`}
+              sx={{
+                color: "error.main",
+                fontSize: 12,
+                fontWeight: 700,
+                whiteSpace: "nowrap",
+                mr: 0.5,
+              }}
+            >
+              {t("CN Redirect")}
+            </Box>
+          )}
+
           {delay === -2 && (
             <Widget>
               <BaseLoading />

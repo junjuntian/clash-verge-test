@@ -12,12 +12,14 @@ interface Props {
   proxy: IProxyItem;
   selected: boolean;
   showType?: boolean;
+  chinaStatus?: INodeChinaStatus;
   onClick?: (name: string) => void;
 }
 
 // 多列布局
 export const ProxyItemMini = (props: Props) => {
-  const { group, proxy, selected, showType = true, onClick } = props;
+  const { group, proxy, selected, showType = true, chinaStatus, onClick } =
+    props;
 
   const { t } = useTranslation();
 
@@ -164,8 +166,29 @@ export const ProxyItemMini = (props: Props) => {
         )}
       </Box>
       <Box
-        sx={{ ml: 0.5, color: "primary.main", display: isPreset ? "none" : "" }}
+        sx={{
+          ml: 0.5,
+          color: "primary.main",
+          display: isPreset ? "none" : "flex",
+          alignItems: "center",
+          flexShrink: 0,
+        }}
       >
+        {chinaStatus?.is_china && (
+          <Box
+            component="span"
+            title={`Gemini: ${chinaStatus.gemini_code || "CHN"}`}
+            sx={{
+              color: "error.main",
+              fontSize: 12,
+              fontWeight: 700,
+              whiteSpace: "nowrap",
+              mr: 0.5,
+            }}
+          >
+            {t("CN Redirect")}
+          </Box>
+        )}
         {delay === -2 && (
           <Widget>
             <BaseLoading />

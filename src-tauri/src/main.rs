@@ -73,6 +73,7 @@ fn main() -> std::io::Result<()> {
             cmds::check_media_unlock,
             cmds::check_media_unlock_item,
             cmds::check_ip_china_status,
+            cmds::check_group_china_status,
             cmds::get_app_dir,
             cmds::copy_icon_file,
             cmds::download_icon_cache,

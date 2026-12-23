@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { Box, IconButton, TextField, SxProps } from "@mui/material";
+import { Box, CircularProgress, IconButton, TextField, SxProps } from "@mui/material";
 import {
   AccessTimeRounded,
   MyLocationRounded,
@@ -19,27 +19,26 @@ import { useVerge } from "@/hooks/use-verge";
 import type { HeadState } from "./use-head-state";
 import type { ProxySortType } from "./use-filter-sort";
 import delayManager from "@/services/delay";
-import { IpChinaCheckDialog } from "./ip-china-dialog";
 
 interface Props {
   sx?: SxProps;
   url?: string;
   groupName: string;
-  currentNode?: string;
   headState: HeadState;
+  checkingChina?: boolean;
   onLocation: () => void;
   onCheckDelay: () => void;
+  onCheckChina: () => void;
   onHeadState: (val: Partial<HeadState>) => void;
 }
 
 export const ProxyHead = (props: Props) => {
-  const { sx = {}, url, groupName, currentNode, headState, onHeadState } = props;
+  const { sx = {}, url, groupName, headState, checkingChina, onHeadState } = props;
 
   const { showType, sortType, filterText, textState, testUrl } = headState;
 
   const { t } = useTranslation();
   const [autoFocus, setAutoFocus] = useState(false);
-  const [chinaCheckOpen, setChinaCheckOpen] = useState(false);
 
   useEffect(() => {
     // fix the focus conflict
@@ -141,18 +140,16 @@ export const ProxyHead = (props: Props) => {
       <IconButton
         size="small"
         color="inherit"
-        title={t("Check IP China Status")}
-        onClick={() => setChinaCheckOpen(true)}
+        disabled={checkingChina}
+        title={t("Check Group IP China Status")}
+        onClick={props.onCheckChina}
       >
-        <TravelExploreRounded />
+        {checkingChina ? (
+          <CircularProgress size={16} color="inherit" />
+        ) : (
+          <TravelExploreRounded />
+        )}
       </IconButton>
-
-      <IpChinaCheckDialog
-        open={chinaCheckOpen}
-        groupName={groupName}
-        currentNode={currentNode}
-        onClose={() => setChinaCheckOpen(false)}
-      />
 
       {textState === "filter" && (
         <TextField

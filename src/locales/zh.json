@@ -370,6 +370,8 @@
   "GeoData Updated": "已更新 GeoData",
   "Currently on the Latest Version": "当前已是最新版本",
   "Check IP China Status": "测试 IP 是否送中",
+  "Check Group IP China Status": "批量测试组内所有节点是否送中",
+  "CN Redirect": "送中",
   "IP China Check Title": "IP 送中 / Gemini 检测",
   "IP China Check Tip": "当前代理出口检测（按当前规则/所选节点）",
   "Testing IP China Status": "正在并发检测 Gemini / 出口 IP / YouTube...",

@@ -765,3 +765,11 @@ interface IIpChinaCheckResult {
   check_time: string;
   gemini_item: IUnlockItem;
 }
+
+interface INodeChinaStatus {
+  group: string;
+  name: string;
+  is_china: boolean;
+  gemini_code?: string | null;
+  status: "china" | "clean" | "other" | "failed";
+}

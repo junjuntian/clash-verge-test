@@ -92,19 +92,138 @@ pub fn patch_profile(index: String, profile: PrfItem) -> CmdResult {
     wrap_err!(timer::Timer::global().refresh())
 }
 
-#[tauri::command]
-pub fn view_profile(app_handle: tauri::AppHandle, index: String) -> CmdResult {
-    let file = {
-        wrap_err!(Config::profiles().latest().get_item(&index))?
-            .file
-            .clone()
-            .ok_or("the file field is null")
-    }?;
+fn sanitize_profile_filename(raw_name: &str, current_ext: &str) -> Option<(String, String)> {
+    let cleaned: String = raw_name
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
 
-    let path = wrap_err!(dirs::app_profiles_dir())?.join(file);
+    let lower = trimmed.to_ascii_lowercase();
+    let (stem, ext) = if lower.ends_with(".yaml") {
+        (&trimmed[..trimmed.len() - 5], "yaml")
+    } else if lower.ends_with(".yml") {
+        (&trimmed[..trimmed.len() - 4], "yml")
+    } else if !current_ext.is_empty() {
+        (trimmed, current_ext)
+    } else {
+        (trimmed, "yaml")
+    };
+
+    let stem = stem.trim().trim_end_matches('.');
+    if stem.is_empty() {
+        return None;
+    }
+
+    let upper_stem = stem.to_ascii_uppercase();
+    if matches!(
+        upper_stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    ) {
+        return None;
+    }
+
+    Some((stem.to_string(), ext.to_string()))
+}
+
+fn sync_profile_yaml_filename(index: &str) -> Result<std::path::PathBuf, String> {
+    let (itype, name, file) = {
+        let profiles = Config::profiles();
+        let latest = profiles.latest();
+        let item = wrap_err!(latest.get_item(&index.to_string()))?;
+        (
+            item.itype.clone().unwrap_or_default(),
+            item.name.clone().unwrap_or_default(),
+            item.file.clone().ok_or_else(|| "the file field is null".to_string())?,
+        )
+    };
+
+    let profiles_dir = wrap_err!(dirs::app_profiles_dir())?;
+    let mut path = profiles_dir.join(&file);
     if !path.exists() {
         ret_err!("the file not found");
     }
+
+    // 仅对远程/本地订阅 yaml 文件按显示名称同步重命名
+    let is_sub = matches!(itype.as_str(), "remote" | "local");
+    let current_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("yaml")
+        .to_ascii_lowercase();
+    let is_yaml = matches!(current_ext.as_str(), "yaml" | "yml");
+
+    if is_sub && is_yaml && !name.trim().is_empty() {
+        if let Some((stem, ext)) = sanitize_profile_filename(&name, &current_ext) {
+            let mut desired_name = format!("{stem}.{ext}");
+            if !desired_name.eq_ignore_ascii_case(&file) {
+                let mut target_path = profiles_dir.join(&desired_name);
+                let mut counter = 1u32;
+                while target_path.exists() && !desired_name.eq_ignore_ascii_case(&file) {
+                    desired_name = format!("{stem}_{counter}.{ext}");
+                    target_path = profiles_dir.join(&desired_name);
+                    counter += 1;
+                    if counter > 999 {
+                        break;
+                    }
+                }
+                if !desired_name.eq_ignore_ascii_case(&file) && !target_path.exists() {
+                    if let Err(err) = std::fs::rename(&path, &target_path) {
+                        log::warn!(target: "app", "failed to rename profile yaml: {err}");
+                    } else {
+                        let patch = PrfItem {
+                            file: Some(desired_name.clone()),
+                            ..PrfItem::default()
+                        };
+                        if let Err(err) = Config::profiles().data().patch_item(index.to_string(), patch) {
+                            // 回滚文件名，避免配置与磁盘不一致
+                            let _ = std::fs::rename(&target_path, &path);
+                            log::error!(target: "app", "failed to persist renamed yaml: {err}");
+                        } else {
+                            path = target_path;
+                            handle::Handle::refresh_profiles();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(path)
+}
+
+#[tauri::command]
+pub fn view_profile(app_handle: tauri::AppHandle, index: String) -> CmdResult {
+    let path = sync_profile_yaml_filename(&index)?;
 
     #[cfg(windows)]
     {
@@ -413,6 +532,14 @@ pub async fn check_media_unlock_item(name: String) -> CmdResult<media_unlock::Un
 #[tauri::command]
 pub async fn check_ip_china_status() -> CmdResult<media_unlock::IpChinaCheckResult> {
     media_unlock::check_ip_china_status().await
+}
+
+#[tauri::command]
+pub async fn check_group_china_status(
+    group_name: String,
+    proxy_names: Vec<String>,
+) -> CmdResult<Vec<media_unlock::NodeChinaStatus>> {
+    media_unlock::check_group_china_status(group_name, proxy_names).await
 }
 
 pub mod service {

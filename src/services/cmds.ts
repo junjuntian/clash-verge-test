@@ -204,6 +204,16 @@ export async function checkIpChinaStatus() {
   return invoke<IIpChinaCheckResult>("check_ip_china_status");
 }
 
+export async function checkGroupChinaStatus(
+  groupName: string,
+  proxyNames: string[]
+) {
+  return invoke<INodeChinaStatus[]>("check_group_china_status", {
+    groupName,
+    proxyNames,
+  });
+}
+
 /// service mode
 
 export async function checkService() {
