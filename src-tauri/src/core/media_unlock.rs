@@ -1,0 +1,1219 @@
+use crate::config::Config;
+use crate::core::handle;
+use chrono::Local;
+use reqwest::{header::USER_AGENT, Client, Proxy, StatusCode, Url};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::Semaphore;
+
+pub const UNLOCK_PROGRESS_EVENT: &str = "verge://unlock-check-progress";
+
+const MAX_CONCURRENT_CHECKS: usize = 4;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const NETFLIX_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+const BAHAMUT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
+
+const GEMINI_NAME: &str = "Gemini";
+const GEMINI_BLOCKED_CODES: [&str; 9] = ["CHN", "RUS", "BLR", "CUB", "IRN", "PRK", "SYR", "HKG", "MAC"];
+const GEMINI_REGION_MARKER: &str = ",2,1,200,\"";
+
+const BILIBILI_CHINA_MAINLAND_NAME: &str = "哔哩哔哩大陆";
+const BILIBILI_CHINA_MAINLAND_URL: &str = "https://api.bilibili.com/pgc/player/web/playurl?avid=82846771&qn=0&type=&otype=json&ep_id=307247&fourk=1&fnver=0&fnval=16&module=bangumi";
+
+const BILIBILI_HK_MC_TW_NAME: &str = "哔哩哔哩港澳台";
+const BILIBILI_HK_MC_TW_URL: &str = "https://api.bilibili.com/pgc/player/web/playurl?avid=18281381&cid=29892777&qn=0&type=&otype=json&ep_id=183799&fourk=1&fnver=0&fnval=16&module=bangumi";
+
+const CHATGPT_WEB_NAME: &str = "ChatGPT Web";
+const CLAUDE_NAME: &str = "Claude";
+const CLAUDE_BLOCKED_CODES: &[&str] = &["AF", "BY", "CN", "CU", "HK", "IR", "KP", "MO", "RU", "SY"];
+
+const DISNEY_NAME: &str = "Disney+";
+const DISNEY_AUTH_HEADER: &str = "Bearer ZGlzbmV5JmJyb3dzZXImMS4wLjA.Cu56AgSfBTDag5NiRA81oLHkDZfu5L3CKadnefEAY84";
+const DISNEY_DEVICE_URL: &str = "https://disney.api.edge.bamgrid.com/devices";
+const DISNEY_TOKEN_URL: &str = "https://disney.api.edge.bamgrid.com/token";
+const DISNEY_GRAPHQL_URL: &str = "https://disney.api.edge.bamgrid.com/graph/v1/device/graphql";
+
+const MUSE_AI_NAME: &str = "Muse AI";
+const MUSE_URL: &str = "https://muse.ai";
+const AYMH_ERROR_MARKERS: &[&str] = &[
+    "Sorry, something went wrong",
+    "static.facebook.com/images/logos",
+];
+
+const NETFLIX_NAME: &str = "Netflix";
+const PRIME_VIDEO_NAME: &str = "Prime Video";
+const SPOTIFY_NAME: &str = "Spotify";
+const TIKTOK_NAME: &str = "TikTok";
+const YOUTUBE_PREMIUM_NAME: &str = "YouTube Premium";
+const BAHAMUT_ANIME_NAME: &str = "Bahamut Anime";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnlockItem {
+    pub name: String,
+    pub status: String,
+    pub region: Option<String>,
+    pub check_time: Option<String>,
+}
+
+impl UnlockItem {
+    pub fn checked(name: &str, status: impl Into<String>, region: Option<String>) -> Self {
+        Self {
+            name: name.to_string(),
+            status: status.into(),
+            region,
+            check_time: Some(get_local_date_string()),
+        }
+    }
+
+    pub fn checked_region(name: &str, status: impl Into<String>, country_code: &str) -> Self {
+        Self::checked(name, status, Some(Self::region_label(country_code)))
+    }
+
+    pub fn region_label(country_code: &str) -> String {
+        let code = country_code.trim().to_ascii_uppercase();
+        let emoji = country_code_to_emoji(&code);
+        format!("{emoji}{code}")
+    }
+
+    pub fn pending(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            status: "Pending".to_string(),
+            region: None,
+            check_time: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpChinaCheckResult {
+    /// "clean" | "china" | "hk_mo" | "unsupported" | "suspected" | "failed"
+    pub verdict: String,
+    pub summary: String,
+    pub exit_ip: Option<String>,
+    pub exit_loc: Option<String>,
+    pub gemini_status: String,
+    pub gemini_region: Option<String>,
+    pub gemini_code: Option<String>,
+    pub youtube_region: Option<String>,
+    pub youtube_code: Option<String>,
+    pub check_time: String,
+    pub gemini_item: UnlockItem,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnlockCheck {
+    BilibiliChinaMainland,
+    BilibiliHkMcTw,
+    ChatGptWeb,
+    Claude,
+    Gemini,
+    MuseAi,
+    YouTubePremium,
+    BahamutAnime,
+    Netflix,
+    DisneyPlus,
+    PrimeVideo,
+    Spotify,
+    TikTok,
+}
+
+impl UnlockCheck {
+    const ALL: &'static [Self] = &[
+        Self::BilibiliChinaMainland,
+        Self::BilibiliHkMcTw,
+        Self::ChatGptWeb,
+        Self::Claude,
+        Self::Gemini,
+        Self::MuseAi,
+        Self::YouTubePremium,
+        Self::BahamutAnime,
+        Self::Netflix,
+        Self::DisneyPlus,
+        Self::PrimeVideo,
+        Self::Spotify,
+        Self::TikTok,
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|check| check.name() == name)
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::BilibiliChinaMainland => BILIBILI_CHINA_MAINLAND_NAME,
+            Self::BilibiliHkMcTw => BILIBILI_HK_MC_TW_NAME,
+            Self::ChatGptWeb => CHATGPT_WEB_NAME,
+            Self::Claude => CLAUDE_NAME,
+            Self::Gemini => GEMINI_NAME,
+            Self::MuseAi => MUSE_AI_NAME,
+            Self::YouTubePremium => YOUTUBE_PREMIUM_NAME,
+            Self::BahamutAnime => BAHAMUT_ANIME_NAME,
+            Self::Netflix => NETFLIX_NAME,
+            Self::DisneyPlus => DISNEY_NAME,
+            Self::PrimeVideo => PRIME_VIDEO_NAME,
+            Self::Spotify => SPOTIFY_NAME,
+            Self::TikTok => TIKTOK_NAME,
+        }
+    }
+
+    async fn check(self, client: &Client) -> UnlockItem {
+        match self {
+            Self::BilibiliChinaMainland => {
+                check_bilibili(client, BILIBILI_CHINA_MAINLAND_NAME, BILIBILI_CHINA_MAINLAND_URL)
+                    .await
+            }
+            Self::BilibiliHkMcTw => {
+                check_bilibili(client, BILIBILI_HK_MC_TW_NAME, BILIBILI_HK_MC_TW_URL).await
+            }
+            Self::ChatGptWeb => check_chatgpt(client).await,
+            Self::Claude => check_claude(client).await,
+            Self::Gemini => check_gemini(client).await,
+            Self::MuseAi => check_muse_ai(client).await,
+            Self::YouTubePremium => check_youtube_premium(client).await,
+            Self::BahamutAnime => check_bahamut_anime(client).await,
+            Self::Netflix => check_netflix(client).await,
+            Self::DisneyPlus => check_disney_plus(client).await,
+            Self::PrimeVideo => check_prime_video(client).await,
+            Self::Spotify => check_spotify(client).await,
+            Self::TikTok => check_tiktok(client).await,
+        }
+    }
+
+    async fn check_with_timeout(self, client: &Client) -> UnlockItem {
+        tokio::time::timeout(CHECK_TIMEOUT, self.check(client))
+            .await
+            .unwrap_or_else(|_| UnlockItem::checked(self.name(), "Failed", None))
+    }
+}
+
+pub fn default_unlock_items() -> Vec<UnlockItem> {
+    UnlockCheck::ALL
+        .iter()
+        .map(|check| UnlockItem::pending(check.name()))
+        .collect()
+}
+
+fn create_client() -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .use_rustls_tls()
+        .http1_only()
+        .no_proxy()
+        .user_agent(DEFAULT_USER_AGENT)
+        .danger_accept_invalid_certs(true)
+        .tcp_keepalive(Duration::from_secs(60))
+        .cookie_store(true)
+        .timeout(CHECK_TIMEOUT);
+
+    let port = Config::verge()
+        .latest()
+        .verge_mixed_port
+        .unwrap_or(Config::clash().data().get_mixed_port());
+    let tun_mode = Config::verge().latest().enable_tun_mode.unwrap_or(false);
+
+    if !tun_mode {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        let proxy = Proxy::all(&proxy_url).map_err(|e| format!("创建代理失败: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("创建HTTP客户端失败: {e}"))
+}
+
+pub async fn check_media_unlock() -> Result<Vec<UnlockItem>, String> {
+    let client = create_client()?;
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CHECKS));
+    let mut handles = Vec::with_capacity(UnlockCheck::ALL.len());
+
+    for check in UnlockCheck::ALL.iter().copied() {
+        let client = client.clone();
+        let semaphore = Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire().await.ok();
+            let item = check.check_with_timeout(&client).await;
+            if let Some(window) = handle::Handle::global().get_window() {
+                let _ = window.emit(UNLOCK_PROGRESS_EVENT, &item);
+            }
+            item
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for task in handles {
+        match task.await {
+            Ok(item) => results.push(item),
+            Err(e) => log::error!(target: "app", "media unlock task failed: {e}"),
+        }
+    }
+
+    Ok(results)
+}
+
+pub async fn check_media_unlock_item(name: String) -> Result<UnlockItem, String> {
+    let check =
+        UnlockCheck::from_name(&name).ok_or_else(|| format!("未知的流媒体检测项目: {name}"))?;
+    let client = create_client()?;
+    Ok(check.check_with_timeout(&client).await)
+}
+
+pub async fn check_ip_china_status() -> Result<IpChinaCheckResult, String> {
+    let client = create_client()?;
+    let (gemini_raw, trace_raw, youtube_raw) = tokio::join!(
+        tokio::time::timeout(CHECK_TIMEOUT, fetch_gemini_detail(&client)),
+        tokio::time::timeout(CHECK_TIMEOUT, fetch_cf_trace(&client)),
+        tokio::time::timeout(CHECK_TIMEOUT, fetch_youtube_code(&client)),
+    );
+
+    let (gemini_status, gemini_code) = gemini_raw.unwrap_or(("Failed", None));
+    let (exit_ip, exit_loc) = trace_raw.unwrap_or((None, None));
+    let youtube_code = youtube_raw.unwrap_or(None);
+
+    let gemini_region = gemini_code
+        .as_deref()
+        .map(UnlockItem::region_label);
+    let youtube_region = youtube_code
+        .as_deref()
+        .map(UnlockItem::region_label);
+
+    let gemini_item = match gemini_code.as_deref() {
+        Some(code) => UnlockItem::checked_region(GEMINI_NAME, gemini_status, code),
+        None => UnlockItem::checked(GEMINI_NAME, gemini_status, None),
+    };
+
+    let norm_gemini = gemini_code.as_deref().map(normalize_alpha2);
+    let norm_exit = exit_loc.as_deref().map(|c| c.to_ascii_uppercase());
+    let norm_yt = youtube_code.as_deref().map(normalize_alpha2);
+
+    let (verdict, summary) = classify_china_verdict(
+        gemini_code.as_deref(),
+        norm_gemini.as_deref(),
+        norm_exit.as_deref(),
+        norm_yt.as_deref(),
+    );
+
+    Ok(IpChinaCheckResult {
+        verdict: verdict.to_string(),
+        summary,
+        exit_ip,
+        exit_loc: norm_exit.as_deref().map(UnlockItem::region_label),
+        gemini_status: gemini_status.to_string(),
+        gemini_region,
+        gemini_code,
+        youtube_region,
+        youtube_code,
+        check_time: get_local_date_string(),
+        gemini_item,
+    })
+}
+
+fn classify_china_verdict(
+    gemini_code: Option<&str>,
+    gemini_alpha2: Option<&str>,
+    exit_alpha2: Option<&str>,
+    yt_alpha2: Option<&str>,
+) -> (&'static str, String) {
+    // 1. Gemini 明确返回 CN
+    if matches!(gemini_code, Some("CHN")) || matches!(gemini_alpha2, Some("CN")) {
+        if let Some(loc) = exit_alpha2 {
+            if loc != "CN" {
+                return (
+                    "suspected",
+                    format!("疑似送中！出口 IP 属地 {loc}，但 Gemini 识别为 CHN（中国大陆）"),
+                );
+            }
+        }
+        return ("china", "已送中 (CHN) — Gemini 不可用".to_string());
+    }
+
+    // 2. Gemini 返回香港 / 澳门
+    if matches!(gemini_code, Some("HKG") | Some("MAC")) {
+        let code = gemini_code.unwrap_or("HKG");
+        if let Some(loc) = exit_alpha2 {
+            if loc != "HK" && loc != "MO" {
+                return (
+                    "suspected",
+                    format!("地区异常/疑似送中！出口 IP 属地 {loc}，但 Gemini 识别为 {code}"),
+                );
+            }
+        }
+        return ("hk_mo", format!("受限地区 ({code}) — Gemini 不支持港澳地区"));
+    }
+
+    // 3. Gemini 返回其他不支持地区
+    if let Some(code) = gemini_code {
+        if GEMINI_BLOCKED_CODES.contains(&code) {
+            return ("unsupported", format!("地区不支持 ({code}) — Gemini 不可用"));
+        }
+        // Gemini 正常，但 YouTube 识别为 CN（辅助预警）
+        if matches!(yt_alpha2, Some("CN")) {
+            return (
+                "suspected",
+                format!("疑似部分送中：Gemini 正常 ({code})，但 YouTube 识别为 CN"),
+            );
+        }
+        return ("clean", format!("未送中，Gemini 可用 ({code})"));
+    }
+
+    // 4. Gemini 请求失败时，退化使用 YouTube + Cloudflare 属地判断
+    if matches!(yt_alpha2, Some("CN")) {
+        return (
+            "suspected",
+            "Gemini 检测失败，但 YouTube 识别为 CN，疑似送中".to_string(),
+        );
+    }
+    if matches!(exit_alpha2, Some("CN")) {
+        return (
+            "china",
+            "Gemini 检测失败，出口 IP 属地为 CN（中国大陆）".to_string(),
+        );
+    }
+    if let Some(loc) = exit_alpha2 {
+        return (
+            "failed",
+            format!("Gemini 页面解析失败（当前出口 IP 属地 {loc}），请重试"),
+        );
+    }
+
+    ("failed", "检测失败，请检查代理连接或节点是否可用".to_string())
+}
+
+async fn fetch_gemini_detail(client: &Client) -> (&'static str, Option<String>) {
+    let Ok(response) = client.get("https://gemini.google.com").send().await else {
+        return ("Failed", None);
+    };
+
+    let Ok(body) = response.text().await else {
+        return ("Failed", None);
+    };
+
+    let Some(code) = body
+        .split_once(GEMINI_REGION_MARKER)
+        .and_then(|(_, rest)| rest.get(..3))
+        .filter(|code| code.bytes().all(|c| c.is_ascii_uppercase()))
+    else {
+        return ("Failed", None);
+    };
+
+    let status = if GEMINI_BLOCKED_CODES.contains(&code) {
+        "No"
+    } else {
+        "Yes"
+    };
+
+    (status, Some(code.to_string()))
+}
+
+async fn fetch_cf_trace(client: &Client) -> (Option<String>, Option<String>) {
+    let Some(body) = get_text(client, "https://www.cloudflare.com/cdn-cgi/trace").await else {
+        return (None, None);
+    };
+
+    let mut ip = None;
+    let mut loc = None;
+    for line in body.lines() {
+        if let Some(v) = line.strip_prefix("ip=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                ip = Some(trimmed.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("loc=") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                loc = Some(trimmed.to_ascii_uppercase());
+            }
+        }
+    }
+    (ip, loc)
+}
+
+async fn fetch_youtube_code(client: &Client) -> Option<String> {
+    let body = get_text(client, "https://www.youtube.com/premium?hl=en").await?;
+    extract_youtube_region(&body)
+}
+
+async fn check_gemini(client: &Client) -> UnlockItem {
+    let (status, code) = fetch_gemini_detail(client).await;
+    match code {
+        Some(c) => UnlockItem::checked_region(GEMINI_NAME, status, &c),
+        None => UnlockItem::checked(GEMINI_NAME, status, None),
+    }
+}
+
+#[derive(Deserialize)]
+struct BilibiliResponse {
+    code: i64,
+}
+
+async fn check_bilibili(client: &Client, name: &str, url: &str) -> UnlockItem {
+    let status = match client.get(url).send().await {
+        Ok(response) => match response.json::<BilibiliResponse>().await {
+            Ok(body) => match body.code {
+                0 => "Yes",
+                -10403 => "No",
+                _ => "Failed",
+            },
+            Err(_) => "Failed",
+        },
+        Err(_) => "Failed",
+    };
+
+    UnlockItem::checked(name, status, None)
+}
+
+#[derive(Deserialize)]
+struct BahamutDeviceResponse {
+    deviceid: String,
+}
+
+async fn check_bahamut_anime(client: &Client) -> UnlockItem {
+    let get = |url: &str| client.get(url).header(USER_AGENT, BAHAMUT_USER_AGENT);
+    let device = match get("https://ani.gamer.com.tw/ajax/getdeviceid.php")
+        .send()
+        .await
+    {
+        Ok(res) => res.json::<BahamutDeviceResponse>().await.ok(),
+        Err(_) => None,
+    };
+
+    let Some(device) = device else {
+        return UnlockItem::checked(BAHAMUT_ANIME_NAME, "Failed", None);
+    };
+
+    let token_url = format!(
+        "https://ani.gamer.com.tw/ajax/token.php?adID=89422&sn=37783&device={}",
+        device.deviceid
+    );
+
+    let unlocked = match get(&token_url).send().await {
+        Ok(res) => match res.text().await {
+            Ok(body) => body.contains("animeSn"),
+            Err(_) => false,
+        },
+        Err(_) => false,
+    };
+
+    if !unlocked {
+        return UnlockItem::checked(BAHAMUT_ANIME_NAME, "No", None);
+    }
+
+    let region = match get("https://ani.gamer.com.tw/").send().await {
+        Ok(res) => res.text().await.ok().and_then(|body| {
+            body.split_once("data-geo=\"")
+                .and_then(|(_, rest)| rest.split_once('"'))
+                .map(|(code, _)| UnlockItem::region_label(code))
+        }),
+        Err(_) => None,
+    };
+
+    UnlockItem::checked(BAHAMUT_ANIME_NAME, "Yes", region)
+}
+
+async fn check_chatgpt(client: &Client) -> UnlockItem {
+    let region = get_trace_location(client, "https://chat.openai.com/cdn-cgi/trace")
+        .await
+        .map(|loc| UnlockItem::region_label(&loc));
+
+    let web_status = get_text(client, "https://api.openai.com/compliance/cookie_requirements")
+        .await
+        .map_or("Failed", |body| {
+            if body.to_ascii_lowercase().contains("unsupported_country") {
+                "Unsupported Country/Region"
+            } else {
+                "Yes"
+            }
+        });
+
+    UnlockItem::checked(CHATGPT_WEB_NAME, web_status, region)
+}
+
+async fn check_claude(client: &Client) -> UnlockItem {
+    let code = get_trace_location(client, "https://claude.ai/cdn-cgi/trace")
+        .await
+        .map(|c| c.trim().to_ascii_uppercase());
+
+    let Some(code) = code else {
+        return UnlockItem::checked(CLAUDE_NAME, "Failed", None);
+    };
+
+    let status = if CLAUDE_BLOCKED_CODES.contains(&code.as_str()) {
+        "No"
+    } else {
+        "Yes"
+    };
+
+    UnlockItem::checked_region(CLAUDE_NAME, status, &code)
+}
+
+#[derive(Deserialize)]
+struct DisneyDeviceResponse {
+    assertion: String,
+}
+
+#[derive(Deserialize)]
+struct DisneyTokenResponse {
+    refresh_token: String,
+}
+
+fn disney_item(status: impl Into<String>, region: Option<String>) -> UnlockItem {
+    UnlockItem::checked(DISNEY_NAME, status, region)
+}
+
+async fn check_disney_plus(client: &Client) -> UnlockItem {
+    let assertion = match disney_get_assertion(client).await {
+        Ok(a) => a,
+        Err(item) => return item,
+    };
+
+    let refresh_token = match disney_get_refresh_token(client, &assertion).await {
+        Ok(t) => t,
+        Err(item) => return item,
+    };
+
+    let unavailable = disney_is_unavailable(client).await;
+
+    let response = match client
+        .post(DISNEY_GRAPHQL_URL)
+        .header("authorization", DISNEY_AUTH_HEADER)
+        .json(&json!({
+            "query": "mutation refreshToken($input: RefreshTokenInput!) { refreshToken(refreshToken: $input) { activeSession { sessionId } } }",
+            "variables": {
+                "input": {
+                    "refreshToken": refresh_token
+                }
+            }
+        }))
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => return disney_item("Failed (Network Connection)", None),
+    };
+
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+
+    if !status.is_success() || body.is_empty() {
+        return disney_fallback_region(client)
+            .await
+            .unwrap_or_else(|| disney_item(format!("Failed (GraphQL: {status})"), None));
+    }
+
+    let Ok(data) = serde_json::from_str::<Value>(&body) else {
+        return disney_fallback_region(client)
+            .await
+            .unwrap_or_else(|| disney_item("Failed (Invalid GraphQL Response)", None));
+    };
+
+    let Some(region) = find_json_string(&data, "countryCode") else {
+        return disney_fallback_region(client)
+            .await
+            .unwrap_or_else(|| disney_item("No", None));
+    };
+
+    if region == "JP" {
+        return UnlockItem::checked_region(DISNEY_NAME, "Yes", region);
+    }
+
+    if unavailable {
+        return disney_item("No", None);
+    }
+
+    match find_json_bool(&data, "inSupportedLocation") {
+        Some(true) => UnlockItem::checked_region(DISNEY_NAME, "Yes", region),
+        Some(false) => disney_item(
+            "Soon",
+            Some(format!("{}（即将上线）", UnlockItem::region_label(region))),
+        ),
+        None => disney_item(format!("Failed (Unknown region status for {region})"), None),
+    }
+}
+
+async fn disney_get_assertion(client: &Client) -> Result<String, UnlockItem> {
+    let response = client
+        .post(DISNEY_DEVICE_URL)
+        .header("authorization", DISNEY_AUTH_HEADER)
+        .json(&json!({
+            "deviceFamily": "browser",
+            "applicationRuntime": "chrome",
+            "deviceProfile": "windows",
+            "attributes": {}
+        }))
+        .send()
+        .await
+        .map_err(|_| disney_item("Failed (Network Connection)", None))?;
+
+    if response.status() == StatusCode::FORBIDDEN {
+        return Err(disney_item("No (IP Banned By Disney+)", None));
+    }
+
+    response
+        .json::<DisneyDeviceResponse>()
+        .await
+        .map(|data| data.assertion)
+        .map_err(|_| disney_item("Failed (Cannot extract assertion)", None))
+}
+
+async fn disney_get_refresh_token(client: &Client, assertion: &str) -> Result<String, UnlockItem> {
+    let response = client
+        .post(DISNEY_TOKEN_URL)
+        .header("authorization", DISNEY_AUTH_HEADER)
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
+            ("latitude", "0"),
+            ("longitude", "0"),
+            ("platform", "browser"),
+            ("subject_token", assertion),
+            ("subject_token_type", "urn:bamtech:params:oauth:token-type:device"),
+        ])
+        .send()
+        .await
+        .map_err(|_| disney_item("Failed (Network Connection)", None))?;
+
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|_| disney_item("Failed (Cannot read token response)", None))?;
+
+    if status == StatusCode::FORBIDDEN
+        || body.contains("forbidden-location")
+        || body.contains("403 ERROR")
+    {
+        return Err(disney_item("No (IP Banned By Disney+)", None));
+    }
+
+    serde_json::from_str::<DisneyTokenResponse>(&body)
+        .map(|data| data.refresh_token)
+        .map_err(|_| disney_item(format!("Failed (Cannot extract refresh token: {status})"), None))
+}
+
+async fn disney_is_unavailable(client: &Client) -> bool {
+    client
+        .get("https://disneyplus.com")
+        .send()
+        .await
+        .map_or(true, |response| {
+            let url = response.url().as_str();
+            url.contains("preview") || url.contains("unavailable")
+        })
+}
+
+async fn disney_fallback_region(client: &Client) -> Option<UnlockItem> {
+    let body = get_text(client, "https://www.disneyplus.com/").await?;
+    let region = extract_quoted_field(&body, "region")?;
+    Some(disney_item(
+        "Yes",
+        Some(format!(
+            "{} (from main page)",
+            UnlockItem::region_label(region)
+        )),
+    ))
+}
+
+async fn check_muse_ai(client: &Client) -> UnlockItem {
+    let Ok(response) = client.get(MUSE_URL).send().await else {
+        return UnlockItem::checked(MUSE_AI_NAME, "Failed (Network Connection)", None);
+    };
+
+    let status = response.status();
+    let landed_on_aymh = response.url().host_str() == Some("auth.muse.ai");
+    let body = response.text().await.unwrap_or_default();
+
+    let behind_anti_bot =
+        landed_on_aymh || AYMH_ERROR_MARKERS.iter().any(|marker| body.contains(marker));
+
+    let result = if behind_anti_bot {
+        "Risky"
+    } else if status.is_success() {
+        "Yes"
+    } else {
+        classify_restricted_status(status).unwrap_or("Failed")
+    };
+
+    UnlockItem::checked(MUSE_AI_NAME, result, None)
+}
+
+#[derive(Deserialize)]
+struct FastResponse {
+    targets: Vec<FastTarget>,
+}
+
+#[derive(Deserialize)]
+struct FastTarget {
+    location: FastLocation,
+}
+
+#[derive(Deserialize)]
+struct FastLocation {
+    country: String,
+}
+
+fn netflix_item(status: impl Into<String>) -> UnlockItem {
+    UnlockItem::checked(NETFLIX_NAME, status, None)
+}
+
+async fn check_netflix(client: &Client) -> UnlockItem {
+    let cdn = check_netflix_cdn(client).await;
+    if cdn.status == "Yes" || cdn.status.starts_with("No") {
+        return cdn;
+    }
+
+    let (r1, r2) = tokio::join!(
+        check_netflix_title(client, "81280792"),
+        check_netflix_title(client, "70143836"),
+    );
+
+    let (Ok(status1), Ok(status2)) = (r1, r2) else {
+        return netflix_item("Failed");
+    };
+
+    if status1 == StatusCode::NOT_FOUND && status2 == StatusCode::NOT_FOUND {
+        return netflix_item("Originals Only");
+    }
+
+    if status1 == StatusCode::FORBIDDEN || status2 == StatusCode::FORBIDDEN {
+        return netflix_item("No");
+    }
+
+    if [status1, status2]
+        .iter()
+        .any(|s| matches!(*s, StatusCode::OK | StatusCode::MOVED_PERMANENTLY))
+    {
+        return check_netflix_region(client).await;
+    }
+
+    netflix_item(format!("Failed (状态码: {status1}_{status2})"))
+}
+
+async fn check_netflix_title(client: &Client, id: &str) -> reqwest::Result<StatusCode> {
+    client
+        .get(format!("https://www.netflix.com/title/{id}"))
+        .timeout(NETFLIX_TIMEOUT)
+        .send()
+        .await
+        .map(|res| res.status())
+}
+
+async fn check_netflix_region(client: &Client) -> UnlockItem {
+    let response = match client
+        .get("https://www.netflix.com/title/80018499")
+        .timeout(NETFLIX_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            log::error!(target: "app", "获取 Netflix 区域信息失败: {e}");
+            return netflix_item("Yes (但无法获取区域)");
+        }
+    };
+
+    let region = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|location| location.split('/').nth(3))
+        .and_then(|region| region.split('-').next())
+        .filter(|region| !region.is_empty())
+        .unwrap_or("us");
+
+    UnlockItem::checked_region(NETFLIX_NAME, "Yes", region)
+}
+
+async fn check_netflix_cdn(client: &Client) -> UnlockItem {
+    let response = match client
+        .get("https://api.fast.com/netflix/speedtest/v2?https=true&token=YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm&urlCount=5")
+        .timeout(NETFLIX_TIMEOUT)
+        .send()
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            log::error!(target: "app", "Fast.com API 请求失败: {e}");
+            return netflix_item("Failed (CDN API)");
+        }
+    };
+
+    if response.status() == StatusCode::FORBIDDEN {
+        return netflix_item("No (IP Banned By Netflix)");
+    }
+
+    match response.json::<FastResponse>().await {
+        Ok(data) => data.targets.first().map_or_else(
+            || netflix_item("Unknown"),
+            |target| UnlockItem::checked_region(NETFLIX_NAME, "Yes", &target.location.country),
+        ),
+        Err(e) => {
+            log::error!(target: "app", "解析 Fast.com API 响应失败: {e}");
+            netflix_item("Failed (解析错误)")
+        }
+    }
+}
+
+async fn check_prime_video(client: &Client) -> UnlockItem {
+    let response = match client.get("https://www.primevideo.com").send().await {
+        Ok(response) => response,
+        Err(_) => {
+            return UnlockItem::checked(PRIME_VIDEO_NAME, "Failed (Network Connection)", None);
+        }
+    };
+
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(_) => {
+            return UnlockItem::checked(PRIME_VIDEO_NAME, "Failed (Cannot Read Response)", None);
+        }
+    };
+
+    if body.contains("isServiceRestricted") {
+        return UnlockItem::checked(PRIME_VIDEO_NAME, "No (Service Not Available)", None);
+    }
+
+    let region = body
+        .split_once(r#""currentTerritory":""#)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map(|(region, _)| region);
+
+    match region {
+        Some(region) => UnlockItem::checked_region(PRIME_VIDEO_NAME, "Yes", region),
+        None => UnlockItem::checked(PRIME_VIDEO_NAME, "Failed (PAGE ERROR)", None),
+    }
+}
+
+async fn check_spotify(client: &Client) -> UnlockItem {
+    let response = match client
+        .get("https://www.spotify.com/api/content/v1/country-selector?platform=web&format=json")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(_) => return UnlockItem::checked(SPOTIFY_NAME, "Failed", None),
+    };
+
+    let status = response.status();
+    let final_url = response.url().clone();
+    let body = response.text().await.unwrap_or_default();
+
+    let region =
+        spotify_extract_region(&final_url).or_else(|| spotify_extract_region_from_body(&body));
+
+    let result = if let Some(s) = classify_restricted_status(status) {
+        s
+    } else if body
+        .to_ascii_lowercase()
+        .contains("not available in your country")
+    {
+        "No"
+    } else {
+        "Yes"
+    };
+
+    UnlockItem::checked(SPOTIFY_NAME, result, region)
+}
+
+fn spotify_extract_region(url: &Url) -> Option<String> {
+    let segment = url.path_segments()?.next()?;
+    if segment.is_empty() || segment == "api" {
+        return None;
+    }
+    let code = segment.split('-').next()?.to_ascii_uppercase();
+    Some(UnlockItem::region_label(&code))
+}
+
+fn spotify_extract_region_from_body(body: &str) -> Option<String> {
+    let code = body
+        .split_once(r#""countryCode":""#)?
+        .1
+        .split_once('"')?
+        .0
+        .to_ascii_uppercase();
+    (!code.is_empty()).then(|| UnlockItem::region_label(&code))
+}
+
+async fn check_tiktok(client: &Client) -> UnlockItem {
+    let (mut status, mut region) =
+        check_tiktok_url(client, "https://www.tiktok.com/cdn-cgi/trace").await;
+
+    if region.is_none() || status == "Failed" {
+        let (fallback_status, fallback_region) =
+            check_tiktok_url(client, "https://www.tiktok.com/").await;
+        if status != "No" {
+            status = fallback_status;
+        }
+        region = region.or(fallback_region);
+    }
+
+    UnlockItem::checked(TIKTOK_NAME, status, region)
+}
+
+async fn check_tiktok_url(client: &Client, url: &str) -> (&'static str, Option<String>) {
+    let Ok(response) = client.get(url).send().await else {
+        return ("Failed", None);
+    };
+    let status = response.status();
+    let Ok(body) = response.text().await else {
+        return ("Failed", None);
+    };
+
+    let verdict = if let Some(s) = classify_restricted_status(status) {
+        s
+    } else {
+        let lower = body.to_ascii_lowercase();
+        if [
+            "access denied",
+            "not available in your region",
+            "tiktok is not available",
+        ]
+        .iter()
+        .any(|text| lower.contains(text))
+        {
+            "No"
+        } else {
+            "Yes"
+        }
+    };
+
+    let region = extract_quoted_field(&body, "region").and_then(|r| {
+        let code = r.split('-').next()?.to_ascii_uppercase();
+        (!code.is_empty()).then(|| UnlockItem::region_label(&code))
+    });
+
+    (verdict, region)
+}
+
+async fn check_youtube_premium(client: &Client) -> UnlockItem {
+    let Ok(response) = client
+        .get("https://www.youtube.com/premium?hl=en")
+        .send()
+        .await
+    else {
+        return UnlockItem::checked(YOUTUBE_PREMIUM_NAME, "Failed", None);
+    };
+
+    let status = response.status();
+    let Ok(body) = response.text().await else {
+        return UnlockItem::checked(YOUTUBE_PREMIUM_NAME, "Failed", None);
+    };
+
+    let region = extract_youtube_region(&body).map(|code| UnlockItem::region_label(&code));
+
+    let lower = body.to_ascii_lowercase();
+    let result = if [
+        "youtube premium is not available in your country",
+        "premium is not available in your country",
+        "premium is not available in your region",
+    ]
+    .iter()
+    .any(|text| lower.contains(text))
+    {
+        "No"
+    } else if status.is_success()
+        && ["youtube premium", "ad-free", r#""browseid":"spunlimited""#]
+            .iter()
+            .any(|text| lower.contains(text))
+    {
+        "Yes"
+    } else {
+        "Failed"
+    };
+
+    UnlockItem::checked(YOUTUBE_PREMIUM_NAME, result, region)
+}
+
+fn extract_youtube_region(body: &str) -> Option<String> {
+    ["GL", "countryCode", "country_code"]
+        .iter()
+        .find_map(|key| extract_quoted_field(body, key))
+        .or_else(|| {
+            let rest = body
+                .split_once(r#"id="country-code""#)
+                .or_else(|| body.split_once("id='country-code'"))?
+                .1;
+            let value = rest.split_once('>')?.1.split_once('<')?.0.trim();
+            (!value.is_empty()).then_some(value)
+        })
+        .map(str::to_ascii_uppercase)
+}
+
+fn get_local_date_string() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+async fn get_text(client: &Client, url: &str) -> Option<String> {
+    client.get(url).send().await.ok()?.text().await.ok()
+}
+
+async fn get_trace_location(client: &Client, url: &str) -> Option<String> {
+    get_text(client, url)
+        .await?
+        .lines()
+        .find_map(|line| line.strip_prefix("loc="))
+        .map(str::to_owned)
+}
+
+fn extract_quoted_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
+    let (_, rest) = body.split_once(&format!(r#""{key}""#))?;
+    let value = rest.split_once(':')?.1.trim_start();
+    let value = value.strip_prefix('"')?;
+    Some(value.split_once('"')?.0)
+}
+
+fn classify_restricted_status(status: StatusCode) -> Option<&'static str> {
+    if matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS
+    ) {
+        Some("No")
+    } else if !status.is_success() {
+        Some("Failed")
+    } else {
+        None
+    }
+}
+
+fn find_json_string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .and_then(Value::as_str)
+            .or_else(|| map.values().find_map(|v| find_json_string(v, key))),
+        Value::Array(array) => array.iter().find_map(|v| find_json_string(v, key)),
+        _ => None,
+    }
+}
+
+fn find_json_bool(value: &Value, key: &str) -> Option<bool> {
+    match value {
+        Value::Object(map) => map
+            .get(key)
+            .and_then(Value::as_bool)
+            .or_else(|| map.values().find_map(|v| find_json_bool(v, key))),
+        Value::Array(array) => array.iter().find_map(|v| find_json_bool(v, key)),
+        _ => None,
+    }
+}
+
+fn country_code_to_emoji(country_code: &str) -> String {
+    let alpha2 = normalize_alpha2(country_code);
+    let bytes = alpha2.as_bytes();
+    if bytes.len() != 2 || !bytes.iter().all(|b| b.is_ascii_uppercase()) {
+        return String::new();
+    }
+    let c1 = 0x1F1E6 + (bytes[0] as u32) - ('A' as u32);
+    let c2 = 0x1F1E6 + (bytes[1] as u32) - ('A' as u32);
+    char::from_u32(c1)
+        .and_then(|x| char::from_u32(c2).map(|y| format!("{x}{y}")))
+        .unwrap_or_default()
+}
+
+fn normalize_alpha2(code: &str) -> String {
+    let uc = code.trim().to_ascii_uppercase();
+    if uc.len() == 2 {
+        return uc;
+    }
+    if uc.len() != 3 {
+        return String::new();
+    }
+    match uc.as_str() {
+        "USA" => "US",
+        "CHN" => "CN",
+        "HKG" => "HK",
+        "MAC" => "MO",
+        "TWN" => "TW",
+        "JPN" => "JP",
+        "KOR" => "KR",
+        "SGP" => "SG",
+        "GBR" => "GB",
+        "DEU" => "DE",
+        "FRA" => "FR",
+        "NLD" => "NL",
+        "CAN" => "CA",
+        "AUS" => "AU",
+        "NZL" => "NZ",
+        "RUS" => "RU",
+        "UKR" => "UA",
+        "BLR" => "BY",
+        "IND" => "IN",
+        "IDN" => "ID",
+        "MYS" => "MY",
+        "THA" => "TH",
+        "VNM" => "VN",
+        "PHL" => "PH",
+        "TUR" => "TR",
+        "ARE" => "AE",
+        "SAU" => "SA",
+        "ISR" => "IL",
+        "BRA" => "BR",
+        "ARG" => "AR",
+        "MEX" => "MX",
+        "CHL" => "CL",
+        "COL" => "CO",
+        "ESP" => "ES",
+        "ITA" => "IT",
+        "CHE" => "CH",
+        "SWE" => "SE",
+        "NOR" => "NO",
+        "FIN" => "FI",
+        "DNK" => "DK",
+        "POL" => "PL",
+        "CZE" => "CZ",
+        "AUT" => "AT",
+        "BEL" => "BE",
+        "IRL" => "IE",
+        "PRT" => "PT",
+        "GRC" => "GR",
+        "HUN" => "HU",
+        "ROU" => "RO",
+        "ZAF" => "ZA",
+        "EGY" => "EG",
+        "NGA" => "NG",
+        "PAK" => "PK",
+        "BGD" => "BD",
+        "KAZ" => "KZ",
+        "IRN" => "IR",
+        "PRK" => "KP",
+        "SYR" => "SY",
+        "CUB" => "CU",
+        "AFG" => "AF",
+        "LUX" => "LU",
+        "ISL" => "IS",
+        "EST" => "EE",
+        "LVA" => "LV",
+        "LTU" => "LT",
+        "BGR" => "BG",
+        "HRV" => "HR",
+        "SVK" => "SK",
+        "SVN" => "SI",
+        "SRB" => "RS",
+        "MDA" => "MD",
+        "GEO" => "GE",
+        "ARM" => "AM",
+        "AZE" => "AZ",
+        "UZB" => "UZ",
+        "KHM" => "KH",
+        "LAO" => "LA",
+        "MMR" => "MM",
+        "LKA" => "LK",
+        "NPL" => "NP",
+        "MNG" => "MN",
+        "QAT" => "QA",
+        "KWT" => "KW",
+        "OMN" => "OM",
+        "BHR" => "BH",
+        "JOR" => "JO",
+        "PER" => "PE",
+        "ECU" => "EC",
+        "URY" => "UY",
+        "CRI" => "CR",
+        "PAN" => "PA",
+        "MAR" => "MA",
+        "KEN" => "KE",
+        _ => return String::new(),
+    }
+    .to_string()
+}

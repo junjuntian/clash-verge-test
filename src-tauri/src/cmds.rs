@@ -106,7 +106,23 @@ pub fn view_profile(app_handle: tauri::AppHandle, index: String) -> CmdResult {
         ret_err!("the file not found");
     }
 
-    wrap_err!(help::open_file(app_handle, path))
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let canonical = dunce::canonicalize(&path).unwrap_or(path);
+        let arg = format!("/select,\"{}\"", canonical.to_string_lossy());
+        let _ = app_handle;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(arg)
+            .spawn()
+            .map_err(|e| format!("failed to reveal yaml file: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(windows))]
+    {
+        wrap_err!(help::open_file(app_handle, path))
+    }
 }
 
 #[tauri::command]
@@ -377,6 +393,26 @@ pub fn exit_app(app_handle: tauri::AppHandle) {
     api::process::kill_children();
     app_handle.exit(0);
     std::process::exit(0);
+}
+
+#[tauri::command]
+pub fn get_unlock_items() -> Vec<media_unlock::UnlockItem> {
+    media_unlock::default_unlock_items()
+}
+
+#[tauri::command]
+pub async fn check_media_unlock() -> CmdResult<Vec<media_unlock::UnlockItem>> {
+    media_unlock::check_media_unlock().await
+}
+
+#[tauri::command]
+pub async fn check_media_unlock_item(name: String) -> CmdResult<media_unlock::UnlockItem> {
+    media_unlock::check_media_unlock_item(name).await
+}
+
+#[tauri::command]
+pub async fn check_ip_china_status() -> CmdResult<media_unlock::IpChinaCheckResult> {
+    media_unlock::check_ip_china_status().await
 }
 
 pub mod service {

@@ -744,3 +744,24 @@ interface IVergeConfig {
   proxy_layout_column?: number;
   test_list?: IVergeTestItem[];
 }
+
+interface IUnlockItem {
+  name: string;
+  status: string;
+  region?: string | null;
+  check_time?: string | null;
+}
+
+interface IIpChinaCheckResult {
+  verdict: "clean" | "china" | "hk_mo" | "unsupported" | "suspected" | "failed";
+  summary: string;
+  exit_ip?: string | null;
+  exit_loc?: string | null;
+  gemini_status: string;
+  gemini_region?: string | null;
+  gemini_code?: string | null;
+  youtube_region?: string | null;
+  youtube_code?: string | null;
+  check_time: string;
+  gemini_item: IUnlockItem;
+}

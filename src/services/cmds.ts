@@ -188,6 +188,22 @@ export async function cmdTestDelay(url: string) {
   return invoke<number>("test_delay", { url });
 }
 
+export async function getUnlockItems() {
+  return invoke<IUnlockItem[]>("get_unlock_items");
+}
+
+export async function checkMediaUnlock() {
+  return invoke<IUnlockItem[]>("check_media_unlock");
+}
+
+export async function checkMediaUnlockItem(name: string) {
+  return invoke<IUnlockItem>("check_media_unlock_item", { name });
+}
+
+export async function checkIpChinaStatus() {
+  return invoke<IIpChinaCheckResult>("check_ip_china_status");
+}
+
 /// service mode
 
 export async function checkService() {

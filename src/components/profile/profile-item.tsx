@@ -244,7 +244,7 @@ export const ProfileItem = (props: Props) => {
       handler: onEditScript,
       disabled: !option?.script,
     },
-    { label: "Open File", handler: onOpenFile, disabled: false },
+    { label: "Open Profile YAML", handler: onOpenFile, disabled: false },
     { label: "Update", handler: () => onUpdate(0), disabled: false },
     { label: "Update(Proxy)", handler: () => onUpdate(2), disabled: false },
     {
@@ -285,7 +285,7 @@ export const ProfileItem = (props: Props) => {
       handler: onEditScript,
       disabled: !option?.script,
     },
-    { label: "Open File", handler: onOpenFile, disabled: false },
+    { label: "Open Profile YAML", handler: onOpenFile, disabled: false },
     {
       label: "Delete",
       handler: () => {
