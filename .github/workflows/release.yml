@@ -45,10 +45,11 @@ jobs:
           version: "9.1.4"
           run_install: false
 
-      - name: Install dependencies and download resources
-        run: |
-          pnpm i
-          pnpm check ${{ env.TARGET }}
+      - name: Install dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Download sidecar and resources
+        run: pnpm check ${{ env.TARGET }}
 
       - name: Build Tauri app (Windows x64)
         env:
