@@ -214,6 +214,16 @@ export async function checkGroupChinaStatus(
   });
 }
 
+export async function checkGroupIpVersions(
+  groupName: string,
+  proxyNames: string[]
+) {
+  return invoke<INodeIpVersion[]>("check_group_ip_versions", {
+    groupName,
+    proxyNames,
+  });
+}
+
 /// service mode
 
 export async function checkService() {

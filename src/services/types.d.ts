@@ -117,6 +117,7 @@ interface IConnectionsItem {
     sourcePort: string;
     destinationPort: string;
     destinationIP?: string;
+    remoteDestination?: string;
     process?: string;
     processPath?: string;
   };
@@ -772,4 +773,17 @@ interface INodeChinaStatus {
   is_china: boolean;
   gemini_code?: string | null;
   status: "china" | "clean" | "other" | "failed";
+}
+
+interface INodeIpVersion {
+  group: string;
+  name: string;
+  version: "ipv4" | "ipv6" | "unknown";
+  ip?: string | null;
+}
+
+interface IIpDisplayInfo {
+  version: "ipv4" | "ipv6";
+  title: string;
+  isLive: boolean;
 }

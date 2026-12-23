@@ -10,6 +10,7 @@ use tokio::sync::Semaphore;
 
 pub const UNLOCK_PROGRESS_EVENT: &str = "verge://unlock-check-progress";
 pub const CHINA_CHECK_PROGRESS_EVENT: &str = "verge://china-check-progress";
+pub const IP_VERSION_PROGRESS_EVENT: &str = "verge://ip-version-progress";
 
 const MAX_CONCURRENT_CHECKS: usize = 4;
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -103,6 +104,258 @@ pub struct IpChinaCheckResult {
     pub youtube_code: Option<String>,
     pub check_time: String,
     pub gemini_item: UnlockItem,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeIpVersion {
+    pub group: String,
+    pub name: String,
+    /// "ipv4" | "ipv6" | "unknown"
+    pub version: String,
+    pub ip: Option<String>,
+}
+
+const IP_PROBE_CONCURRENCY: usize = 12;
+const IP_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn probe_single_node_ip_version(
+    group: String,
+    name: String,
+    proxy_val: serde_yaml::Value,
+) -> NodeIpVersion {
+    let mapping = match proxy_val.as_mapping() {
+        Some(m) => m,
+        None => {
+            return NodeIpVersion {
+                group,
+                name,
+                version: "unknown".to_string(),
+                ip: None,
+            }
+        }
+    };
+
+    let server = mapping
+        .get(&serde_yaml::Value::from("server"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let port = mapping
+        .get(&serde_yaml::Value::from("port"))
+        .and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+        })
+        .unwrap_or(0) as u16;
+    let ip_version_pref = mapping
+        .get(&serde_yaml::Value::from("ip-version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("dual")
+        .to_ascii_lowercase();
+
+    if server.is_empty() || port == 0 {
+        return NodeIpVersion {
+            group,
+            name,
+            version: "unknown".to_string(),
+            ip: None,
+        };
+    }
+
+    // 如果本身就是 IP 字面量，直接判断
+    if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+        let ver = if ip.is_ipv6() { "ipv6" } else { "ipv4" };
+        return NodeIpVersion {
+            group,
+            name,
+            version: ver.to_string(),
+            ip: Some(ip.to_string()),
+        };
+    }
+
+    // 解析域名的 IPv4 / IPv6 地址
+    let resolved = tokio::time::timeout(
+        IP_PROBE_TIMEOUT,
+        tokio::net::lookup_host((server.as_str(), port)),
+    )
+    .await;
+
+    let mut v4_addr: Option<std::net::SocketAddr> = None;
+    let mut v6_addr: Option<std::net::SocketAddr> = None;
+
+    if let Ok(Ok(addrs)) = resolved {
+        for addr in addrs {
+            if addr.is_ipv4() && v4_addr.is_none() {
+                v4_addr = Some(addr);
+            } else if addr.is_ipv6() && v6_addr.is_none() {
+                v6_addr = Some(addr);
+            }
+            if v4_addr.is_some() && v6_addr.is_some() {
+                break;
+            }
+        }
+    }
+
+    // 遵守节点 ip-version 限制
+    if ip_version_pref == "ipv4" {
+        v6_addr = None;
+    } else if ip_version_pref == "ipv6" {
+        v4_addr = None;
+    }
+
+    let connect_result: Option<std::net::SocketAddr> = match (v4_addr, v6_addr) {
+        (Some(a4), Some(a6)) => {
+            if ip_version_pref == "ipv4-prefer" {
+                if tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a4))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+                {
+                    Some(a4)
+                } else if tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a6))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+                {
+                    Some(a6)
+                } else {
+                    None
+                }
+            } else if ip_version_pref == "ipv6-prefer" {
+                if tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a6))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+                {
+                    Some(a6)
+                } else if tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a4))
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+                {
+                    Some(a4)
+                } else {
+                    None
+                }
+            } else {
+                // 双栈竞速（模拟 Happy Eyeballs）
+                tokio::select! {
+                    r4 = tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a4)) => {
+                        if r4.ok().and_then(Result::ok).is_some() {
+                            Some(a4)
+                        } else if tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a6))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some()
+                        {
+                            Some(a6)
+                        } else {
+                            None
+                        }
+                    }
+                    r6 = tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a6)) => {
+                        if r6.ok().and_then(Result::ok).is_some() {
+                            Some(a6)
+                        } else if tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a4))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some()
+                        {
+                            Some(a4)
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+        }
+        (Some(a4), None) => tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a4))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|_| a4),
+        (None, Some(a6)) => tokio::time::timeout(IP_PROBE_TIMEOUT, tokio::net::TcpStream::connect(a6))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|_| a6),
+        (None, None) => None,
+    };
+
+    match connect_result {
+        Some(addr) => NodeIpVersion {
+            group,
+            name,
+            version: if addr.is_ipv6() {
+                "ipv6".to_string()
+            } else {
+                "ipv4".to_string()
+            },
+            ip: Some(addr.ip().to_string()),
+        },
+        None => NodeIpVersion {
+            group,
+            name,
+            version: "unknown".to_string(),
+            ip: None,
+        },
+    }
+}
+
+pub async fn check_group_ip_versions(
+    group_name: String,
+    proxy_names: Vec<String>,
+) -> Result<Vec<NodeIpVersion>, String> {
+    let all_proxies = collect_runtime_proxies();
+    let mut targets = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for name in proxy_names {
+        if matches!(
+            name.as_str(),
+            "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE"
+        ) {
+            continue;
+        }
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(val) = all_proxies.get(&name) {
+            targets.push((name, val.clone()));
+        }
+    }
+
+    let semaphore = Arc::new(Semaphore::new(IP_PROBE_CONCURRENCY));
+    let mut handles = Vec::with_capacity(targets.len());
+
+    for (node_name, val) in targets {
+        let group = group_name.clone();
+        let semaphore = Arc::clone(&semaphore);
+        handles.push(tokio::spawn(async move {
+            let _permit = semaphore.acquire().await.ok();
+            let item = probe_single_node_ip_version(group, node_name, val).await;
+            if let Some(window) = handle::Handle::global().get_window() {
+                let _ = window.emit(IP_VERSION_PROGRESS_EVENT, &item);
+            }
+            item
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(item) = h.await {
+            results.push(item);
+        }
+    }
+
+    Ok(results)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

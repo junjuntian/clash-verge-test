@@ -13,13 +13,21 @@ interface Props {
   selected: boolean;
   showType?: boolean;
   chinaStatus?: INodeChinaStatus;
+  ipInfo?: IIpDisplayInfo;
   onClick?: (name: string) => void;
 }
 
 // 多列布局
 export const ProxyItemMini = (props: Props) => {
-  const { group, proxy, selected, showType = true, chinaStatus, onClick } =
-    props;
+  const {
+    group,
+    proxy,
+    selected,
+    showType = true,
+    chinaStatus,
+    ipInfo,
+    onClick,
+  } = props;
 
   const { t } = useTranslation();
 
@@ -174,6 +182,22 @@ export const ProxyItemMini = (props: Props) => {
           flexShrink: 0,
         }}
       >
+        {ipInfo && (
+          <Box
+            component="span"
+            title={ipInfo.title}
+            sx={{
+              color:
+                ipInfo.version === "ipv6" ? "info.main" : "text.secondary",
+              fontSize: 11,
+              fontWeight: ipInfo.version === "ipv6" || ipInfo.isLive ? 700 : 500,
+              whiteSpace: "nowrap",
+              mr: 0.6,
+            }}
+          >
+            {ipInfo.version}
+          </Box>
+        )}
         {chinaStatus?.is_china && (
           <Box
             component="span"

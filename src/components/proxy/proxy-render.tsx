@@ -26,6 +26,7 @@ interface RenderProps {
   item: IRenderItem;
   indent: boolean;
   chinaMap?: Record<string, INodeChinaStatus>;
+  ipDisplayMap?: Record<string, IIpDisplayInfo>;
   checkingChina?: boolean;
   onLocation: (group: IProxyGroupItem) => void;
   onCheckAll: (groupName: string) => void;
@@ -39,6 +40,7 @@ export const ProxyRender = (props: RenderProps) => {
     indent,
     item,
     chinaMap,
+    ipDisplayMap,
     checkingChina,
     onLocation,
     onCheckAll,
@@ -161,6 +163,7 @@ export const ProxyRender = (props: RenderProps) => {
         selected={group.now === proxy?.name}
         showType={headState?.showType}
         chinaStatus={chinaMap?.[`${group.name}::${proxy?.name}`]}
+        ipInfo={ipDisplayMap?.[proxy?.name || ""]}
         sx={{ py: 0, pl: 2 }}
         onClick={() => onChangeProxy(group, proxy!)}
       />
@@ -195,10 +198,11 @@ export const ProxyRender = (props: RenderProps) => {
           selected={group.now === proxy.name}
           showType={headState?.showType}
           chinaStatus={chinaMap?.[`${group.name}::${proxy.name}`]}
+          ipInfo={ipDisplayMap?.[proxy.name]}
           onClick={() => onChangeProxy(group, proxy!)}
         />
       ));
-    }, [proxyCol, group, headState, chinaMap]);
+    }, [proxyCol, group, headState, chinaMap, ipDisplayMap]);
     return (
       <Box
         sx={{

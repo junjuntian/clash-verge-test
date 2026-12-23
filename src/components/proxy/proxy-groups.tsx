@@ -9,7 +9,10 @@ import {
   deleteConnection,
   getGroupProxyDelays,
 } from "@/services/api";
-import { checkGroupChinaStatus } from "@/services/cmds";
+import {
+  checkGroupChinaStatus,
+  checkGroupIpVersions,
+} from "@/services/cmds";
 import { useProfiles } from "@/hooks/use-profiles";
 import { useVerge } from "@/hooks/use-verge";
 import { BaseEmpty, Notice } from "../base";
@@ -19,6 +22,15 @@ import delayManager from "@/services/delay";
 import { useTranslation } from "react-i18next";
 
 const CHINA_CHECK_PROGRESS_EVENT = "verge://china-check-progress";
+const IP_VERSION_PROGRESS_EVENT = "verge://ip-version-progress";
+
+interface LiveNodeIpInfo {
+  version: "ipv4" | "ipv6";
+  ip: string;
+  startTs: number;
+  v4Count: number;
+  v6Count: number;
+}
 
 interface Props {
   mode: string;
@@ -36,23 +48,93 @@ export const ProxyGroups = (props: Props) => {
 
   const virtuosoRef = useRef<VirtuosoHandle>(null);
   const [chinaMap, setChinaMap] = useState<Record<string, INodeChinaStatus>>({});
+  const [probedIpMap, setProbedIpMap] = useState<Record<string, INodeIpVersion>>(
+    {}
+  );
+  const [liveIpMap, setLiveIpMap] = useState<Record<string, LiveNodeIpInfo>>({});
   const [checkingChinaGroups, setCheckingChinaGroups] = useState<
     Record<string, boolean>
   >({});
 
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    let unlistenChina: (() => void) | undefined;
+    let unlistenIp: (() => void) | undefined;
+
     void listen<INodeChinaStatus>(CHINA_CHECK_PROGRESS_EVENT, (event) => {
       const item = event.payload;
       if (!item?.group || !item?.name) return;
       const key = `${item.group}::${item.name}`;
       setChinaMap((prev) => ({ ...prev, [key]: item }));
     }).then((fn) => {
-      unlisten = fn;
+      unlistenChina = fn;
+    });
+
+    void listen<INodeIpVersion>(IP_VERSION_PROGRESS_EVENT, (event) => {
+      const item = event.payload;
+      if (!item?.group || !item?.name) return;
+      const key = `${item.group}::${item.name}`;
+      setProbedIpMap((prev) => ({ ...prev, [key]: item }));
+    }).then((fn) => {
+      unlistenIp = fn;
     });
 
     return () => {
-      if (unlisten) unlisten();
+      if (unlistenChina) unlistenChina();
+      if (unlistenIp) unlistenIp();
+    };
+  }, []);
+
+  // 实时监测正在使用中的节点实际走的是 IPv4 还是 IPv6
+  useEffect(() => {
+    let cancelled = false;
+
+    const pollConnections = async () => {
+      try {
+        const res = await getConnections();
+        if (cancelled) return;
+        const next: Record<string, LiveNodeIpInfo> = {};
+        const conns = res?.connections ?? [];
+        for (const conn of conns) {
+          const remote = conn.metadata?.remoteDestination?.trim();
+          const nodeName = conn.chains?.[0];
+          if (!remote || !nodeName) continue;
+          const version: "ipv4" | "ipv6" = remote.includes(":")
+            ? "ipv6"
+            : "ipv4";
+          const startTs = Date.parse(conn.start || "") || 0;
+          const existing = next[nodeName];
+          if (!existing) {
+            next[nodeName] = {
+              version,
+              ip: remote,
+              startTs,
+              v4Count: version === "ipv4" ? 1 : 0,
+              v6Count: version === "ipv6" ? 1 : 0,
+            };
+          } else {
+            if (version === "ipv4") existing.v4Count += 1;
+            else existing.v6Count += 1;
+            if (startTs >= existing.startTs) {
+              existing.version = version;
+              existing.ip = remote;
+              existing.startTs = startTs;
+            }
+          }
+        }
+        setLiveIpMap(next);
+      } catch {
+        // ignore transient polling errors
+      }
+    };
+
+    void pollConnections();
+    const timer = window.setInterval(() => {
+      void pollConnections();
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
     };
   }, []);
 
@@ -111,6 +193,12 @@ export const ProxyGroups = (props: Props) => {
     }
 
     const names = proxies.filter((p) => !p!.provider).map((p) => p!.name);
+    const allNames = [...new Set(proxies.map((p) => p!.name))];
+
+    // 同步探测各节点实际连向 IPv4 还是 IPv6（不阻塞延迟测试）
+    if (allNames.length > 0) {
+      void checkGroupIpVersions(groupName, allNames).catch(() => {});
+    }
 
     await Promise.race([
       delayManager.checkListDelay(names, groupName, timeout),
@@ -188,6 +276,36 @@ export const ProxyGroups = (props: Props) => {
     return <BaseEmpty text={t("clash_mode_direct")} />;
   }
 
+  const buildIpDisplayMap = (groupName?: string) => {
+    const map: Record<string, IIpDisplayInfo> = {};
+    if (!groupName) return map;
+    const prefix = `${groupName}::`;
+    Object.keys(probedIpMap).forEach((k) => {
+      if (!k.startsWith(prefix)) return;
+      const item = probedIpMap[k];
+      if (item.version === "ipv4" || item.version === "ipv6") {
+        map[item.name] = {
+          version: item.version,
+          isLive: false,
+          title: `测速探测 · ${item.version.toUpperCase()}${item.ip ? ` (${item.ip})` : ""}`,
+        };
+      }
+    });
+    Object.keys(liveIpMap).forEach((nodeName) => {
+      const live = liveIpMap[nodeName];
+      const both = live.v4Count > 0 && live.v6Count > 0;
+      const detail = both
+        ? `当前活跃: IPv6×${live.v6Count}, IPv4×${live.v4Count}`
+        : `当前活跃: ${live.version.toUpperCase()}×${live.version === "ipv6" ? live.v6Count : live.v4Count}`;
+      map[nodeName] = {
+        version: live.version,
+        isLive: true,
+        title: `实时连接 · ${live.version.toUpperCase()} (${live.ip}) | ${detail}`,
+      };
+    });
+    return map;
+  };
+
   return (
     <Virtuoso
       ref={virtuosoRef}
@@ -200,6 +318,7 @@ export const ProxyGroups = (props: Props) => {
           item={renderList[index]}
           indent={mode === "rule" || mode === "script"}
           chinaMap={chinaMap}
+          ipDisplayMap={buildIpDisplayMap(renderList[index].group?.name)}
           checkingChina={
             !!checkingChinaGroups[renderList[index].group?.name || ""]
           }

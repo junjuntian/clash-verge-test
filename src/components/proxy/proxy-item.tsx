@@ -23,6 +23,7 @@ interface Props {
   selected: boolean;
   showType?: boolean;
   chinaStatus?: INodeChinaStatus;
+  ipInfo?: IIpDisplayInfo;
   sx?: SxProps<Theme>;
   onClick?: (name: string) => void;
 }
@@ -46,8 +47,16 @@ const TypeBox = styled(Box)(({ theme }) => ({
 }));
 
 export const ProxyItem = (props: Props) => {
-  const { group, proxy, selected, showType = true, chinaStatus, sx, onClick } =
-    props;
+  const {
+    group,
+    proxy,
+    selected,
+    showType = true,
+    chinaStatus,
+    ipInfo,
+    sx,
+    onClick,
+  } = props;
   const { t } = useTranslation();
 
   const presetList = ["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
@@ -146,6 +155,23 @@ export const ProxyItem = (props: Props) => {
             flexShrink: 0,
           }}
         >
+          {ipInfo && (
+            <Box
+              component="span"
+              title={ipInfo.title}
+              sx={{
+                color:
+                  ipInfo.version === "ipv6" ? "info.main" : "text.secondary",
+                fontSize: 11,
+                fontWeight: ipInfo.version === "ipv6" || ipInfo.isLive ? 700 : 500,
+                whiteSpace: "nowrap",
+                mr: 0.6,
+              }}
+            >
+              {ipInfo.version}
+            </Box>
+          )}
+
           {chinaStatus?.is_china && (
             <Box
               component="span"

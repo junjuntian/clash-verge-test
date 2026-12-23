@@ -542,6 +542,14 @@ pub async fn check_group_china_status(
     media_unlock::check_group_china_status(group_name, proxy_names).await
 }
 
+#[tauri::command]
+pub async fn check_group_ip_versions(
+    group_name: String,
+    proxy_names: Vec<String>,
+) -> CmdResult<Vec<media_unlock::NodeIpVersion>> {
+    media_unlock::check_group_ip_versions(group_name, proxy_names).await
+}
+
 pub mod service {
     use super::*;
     use crate::core::service;
