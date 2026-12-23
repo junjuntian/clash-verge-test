@@ -89,12 +89,31 @@ async function getLatestAlphaVersion() {
       ...options,
       method: "GET",
     });
-    let v = await response.text();
-    META_ALPHA_VERSION = v.trim(); // Trim to remove extra whitespaces
+    if (!response.ok) {
+      console.warn(
+        `[WARN]: Alpha version.txt returned HTTP ${response.status}, will fall back to stable mihomo`
+      );
+      META_ALPHA_VERSION = null;
+      return false;
+    }
+    const v = (await response.text()).trim();
+    if (!v || /not found/i.test(v) || /\s/.test(v)) {
+      console.warn(
+        `[WARN]: Invalid alpha version "${v}", will fall back to stable mihomo`
+      );
+      META_ALPHA_VERSION = null;
+      return false;
+    }
+    META_ALPHA_VERSION = v;
     console.log(`Latest alpha version: ${META_ALPHA_VERSION}`);
+    return true;
   } catch (error) {
-    console.error("Error fetching latest alpha version:", error.message);
-    process.exit(1);
+    console.warn(
+      "[WARN]: Error fetching latest alpha version, will fall back to stable mihomo:",
+      error.message
+    );
+    META_ALPHA_VERSION = null;
+    return false;
   }
 }
 
@@ -315,6 +334,9 @@ async function downloadFile(url, path) {
     method: "GET",
     headers: { "Content-Type": "application/octet-stream" },
   });
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status} when downloading "${url}"`);
+  }
   const buffer = await response.arrayBuffer();
   await fs.writeFile(path, new Uint8Array(buffer));
 
@@ -421,18 +443,51 @@ const resolveEnableLoopback = () =>
     downloadURL: `https://github.com/Kuingsmile/uwp-tool/releases/download/latest/enableLoopback.exe`,
   });
 
+let stableSidecarPromise = null;
+const ensureStableMihomo = () => {
+  if (!stableSidecarPromise) {
+    stableSidecarPromise = getLatestReleaseVersion()
+      .then(() => resolveSidecar(clashMeta()))
+      .catch((err) => {
+        stableSidecarPromise = null;
+        throw err;
+      });
+  }
+  return stableSidecarPromise;
+};
+
+const resolveMihomoAlphaWithFallback = async () => {
+  const ok = await getLatestAlphaVersion();
+  if (ok) {
+    await resolveSidecar(clashMetaAlpha());
+    return;
+  }
+
+  const ext = platform === "win32" ? ".exe" : "";
+  const sidecarDir = path.join(cwd, "src-tauri", "sidecar");
+  const stablePath = path.join(sidecarDir, `verge-mihomo-${SIDECAR_HOST}${ext}`);
+  const alphaPath = path.join(
+    sidecarDir,
+    `verge-mihomo-alpha-${SIDECAR_HOST}${ext}`
+  );
+
+  await ensureStableMihomo();
+  await fs.copyFile(stablePath, alphaPath);
+  console.log(
+    `[INFO]: alpha unavailable, copied stable mihomo to "${alphaPath}"`
+  );
+};
+
 const tasks = [
   // { name: "clash", func: resolveClash, retry: 5 },
   {
-    name: "verge-mihomo-alpha",
-    func: () =>
-      getLatestAlphaVersion().then(() => resolveSidecar(clashMetaAlpha())),
+    name: "verge-mihomo",
+    func: ensureStableMihomo,
     retry: 5,
   },
   {
-    name: "verge-mihomo",
-    func: () =>
-      getLatestReleaseVersion().then(() => resolveSidecar(clashMeta())),
+    name: "verge-mihomo-alpha",
+    func: resolveMihomoAlphaWithFallback,
     retry: 5,
   },
   { name: "plugin", func: resolvePlugin, retry: 5, winOnly: true },
