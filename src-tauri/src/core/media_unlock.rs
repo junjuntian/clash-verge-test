@@ -205,7 +205,6 @@ fn create_client() -> Result<Client, String> {
         .user_agent(DEFAULT_USER_AGENT)
         .danger_accept_invalid_certs(true)
         .tcp_keepalive(Duration::from_secs(60))
-        .cookie_store(true)
         .timeout(CHECK_TIMEOUT);
 
     let port = Config::verge()
