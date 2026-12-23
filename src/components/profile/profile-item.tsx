@@ -32,6 +32,7 @@ import parseTraffic from "@/utils/parse-traffic";
 import { ConfirmViewer } from "@/components/profile/confirm-viewer";
 import { open } from "@tauri-apps/api/shell";
 import { ProxiesEditorViewer } from "./proxies-editor-viewer";
+import { QrViewer } from "./qr-viewer";
 const round = keyframes`
   from { transform: rotate(0deg); }
   to { transform: rotate(360deg); }
@@ -121,6 +122,7 @@ export const ProfileItem = (props: Props) => {
   const [mergeOpen, setMergeOpen] = useState(false);
   const [scriptOpen, setScriptOpen] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [qrOpen, setQrOpen] = useState(false);
 
   const onOpenHome = () => {
     setAnchorEl(null);
@@ -175,6 +177,11 @@ export const ProfileItem = (props: Props) => {
       Notice.error(err?.message || err.toString());
     }
   });
+
+  const onShareQrCode = () => {
+    setAnchorEl(null);
+    setQrOpen(true);
+  };
 
   /// 0 不使用任何代理
   /// 1 使用订阅好的代理
@@ -245,6 +252,7 @@ export const ProfileItem = (props: Props) => {
       disabled: !option?.script,
     },
     { label: "Open Profile YAML", handler: onOpenFile, disabled: false },
+    { label: "Share QR Code", handler: onShareQrCode, disabled: false },
     { label: "Update", handler: () => onUpdate(0), disabled: false },
     { label: "Update(Proxy)", handler: () => onUpdate(2), disabled: false },
     {
@@ -565,6 +573,15 @@ export const ProfileItem = (props: Props) => {
           setConfirmOpen(false);
         }}
       />
+
+      {qrOpen && itemData.url && (
+        <QrViewer
+          open={qrOpen}
+          value={itemData.url}
+          title={itemData.name}
+          onClose={() => setQrOpen(false)}
+        />
+      )}
     </Box>
   );
 };

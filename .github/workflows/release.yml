@@ -47,7 +47,7 @@ jobs:
 
       - name: Install dependencies and download resources
         run: |
-          pnpm install --frozen-lockfile
+          pnpm i
           pnpm check ${{ env.TARGET }}
 
       - name: Build Tauri app (Windows x64)

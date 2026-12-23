@@ -155,6 +155,8 @@
   "Edit File": "编辑文件",
   "Open File": "打开文件",
   "Open Profile YAML": "打开订阅yaml",
+  "Share QR Code": "分享二维码",
+  "QR Code": "订阅二维码",
   "Update": "更新",
   "Update(Proxy)": "更新(代理)",
   "Confirm deletion": "确认删除",
