@@ -11,7 +11,7 @@ mod feat;
 mod utils;
 
 use crate::utils::{init, resolve, server};
-use tauri::{api, SystemTray};
+use tauri::SystemTray;
 
 fn main() -> std::io::Result<()> {
     // 单例检测
@@ -128,10 +128,6 @@ fn main() -> std::io::Result<()> {
     app.run(|app_handle, e| match e {
         tauri::RunEvent::ExitRequested { api, .. } => {
             api.prevent_exit();
-        }
-        tauri::RunEvent::Updater(tauri::UpdaterEvent::Downloaded) => {
-            resolve::resolve_reset();
-            api::process::kill_children();
         }
         tauri::RunEvent::WindowEvent { label, event, .. } => {
             if label == "main" {

@@ -2,7 +2,7 @@ use crate::{
     config::*,
     core::*,
     feat,
-    utils::{dirs, help, resolve},
+    utils::{dirs, resolve},
 };
 use crate::{ret_err, wrap_err};
 use anyhow::{Context, Result};
@@ -121,7 +121,7 @@ pub fn view_profile(app_handle: tauri::AppHandle, index: String) -> CmdResult {
 
     #[cfg(not(windows))]
     {
-        wrap_err!(help::open_file(app_handle, path))
+        wrap_err!(crate::utils::help::open_file(app_handle, path))
     }
 }
 
